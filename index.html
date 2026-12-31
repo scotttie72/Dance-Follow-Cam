@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Dance Follow Cam</title>
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{height:100%;background:#111;color:#fff;font:16px system-ui,sans-serif}
+  body{display:flex;flex-direction:column;height:100dvh}
+  #stage{flex:1;min-height:0;position:relative}
+  #out{width:100%;height:100%;object-fit:contain;display:block;touch-action:manipulation}
+  #mini{position:absolute;right:8px;top:8px;width:32%;max-height:35%;border:2px solid #fff8;background:#000}
+  #msg{position:absolute;left:8px;bottom:8px;right:8px;text-align:center;background:#000b;padding:8px;border-radius:8px}
+  .bar{display:flex;flex-wrap:wrap;gap:8px;padding:8px;justify-content:center;align-items:center}
+  button,select,a.btn{font:inherit;padding:12px 14px;border-radius:10px;border:0;background:#333;color:#fff;text-decoration:none}
+  button:disabled{opacity:.4}
+  #rec{background:#c62828;font-weight:700;min-width:120px}
+  #start{background:#2e7d32;font-weight:700}
+  label{display:flex;gap:6px;align-items:center}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="out" width="720" height="1280"></canvas>
+  <canvas id="mini" title="Whole camera view. Tap a person to follow."></canvas>
+  <div id="msg" role="status">Put the phone on a tripod, then tap Start camera.</div>
+</div>
+<div class="bar">
+  <button id="start">Start camera</button>
+  <button id="rec" disabled>Record</button>
+  <select id="facing" aria-label="Camera"><option value="environment">Back camera</option><option value="user">Front camera</option></select>
+  <select id="shape" aria-label="Video shape"><option value="tall">Tall 9:16</option><option value="wide">Wide 16:9</option></select>
+  <select id="fill" aria-label="Framing"><option value="0.8">Full body</option><option value="0.65">More room</option><option value="0.5">Wide shot</option></select>
+  <label><input type="checkbox" id="mirror"> Mirror</label>
+  <a class="btn" id="save" hidden>Save video</a>
+</div>
+<video id="cam" playsinline muted hidden></video>
+
+<script type="module">
+const V = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
+const $ = id => document.getElementById(id);
+const video = $('cam'), out = $('out'), mini = $('mini');
+const octx = out.getContext('2d'), mctx = mini.getContext('2d');
+const probe = document.createElement('canvas'); probe.width = probe.height = 8;
+const pctx = probe.getContext('2d', {willReadFrequently:true});
+
+let landmarker, camStream, recorder, wakeLock;
+let people = [], target = null, crop = null;
+let lastVideoTime = -1, lastSeen = 0, lastFrame = 0, running = false;
+
+const say = t => { $('msg').textContent = t; $('msg').hidden = !t; };
+
+async function loadModel() {
+  if (landmarker) return;
+  const {FilesetResolver, PoseLandmarker} = await import(V + '/vision_bundle.mjs');
+  const files = await FilesetResolver.forVisionTasks(V + '/wasm');
+  const make = delegate => PoseLandmarker.createFromOptions(files, {
+    baseOptions: {modelAssetPath: MODEL, delegate}, runningMode: 'VIDEO', numPoses: 4
+  });
+  landmarker = await make('GPU').catch(() => make('CPU'));
+}
+
+async function startCamera() {
+  camStream?.getTracks().forEach(t => t.stop());
+  camStream = await navigator.mediaDevices.getUserMedia({
+    video: {facingMode: $('facing').value, width:{ideal:1920}, height:{ideal:1080}, frameRate:{ideal:30}},
+    audio: {echoCancellation:false, noiseSuppression:false, autoGainControl:false}
+  });
+  video.srcObject = camStream;
+  await video.play();
+  target = null; crop = null; lastVideoTime = -1;
+}
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  try {
+    say('Starting camera…');
+    await startCamera();
+    say('Loading the person finder…');
+    await loadModel();
+    $('rec').disabled = false;
+    $('start').hidden = true;
+    say('Tap the instructor in the small picture.');
+    wakeLock = await navigator.wakeLock?.request('screen').catch(() => null);
+    if (!running) { running = true; requestAnimationFrame(frame); }
+  } catch (e) {
+    $('start').disabled = false;
+    say(e.name === 'NotAllowedError' ? 'Camera or microphone was blocked. Allow both in Chrome site settings.'
+      : 'Could not start: ' + e.message);
+  }
+};
+
+$('facing').onchange = () => { if (running) startCamera().catch(e => say('Camera error: ' + e.message)); };
+$('shape').onchange = () => {
+  const tall = $('shape').value === 'tall';
+  out.width = tall ? 720 : 1280; out.height = tall ? 1280 : 720; crop = null;
+};
+document.addEventListener('visibilitychange', async () => {
+  if (!document.hidden && running) wakeLock = await navigator.wakeLock?.request('screen').catch(() => null);
+  if (document.hidden && recorder?.state === 'recording') recorder.stop();
+});
+
+// Turn one set of pose landmarks into a box (all values 0..1 of the camera frame)
+function toPerson(lm) {
+  const seen = lm.filter(p => (p.visibility ?? 1) > 0.4 && p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1);
+  if (seen.length < 6) return null;
+  const xs = seen.map(p => p.x), ys = seen.map(p => p.y);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+  y0 = Math.max(0, y0 - (y1 - y0) * 0.12);   // room for head and hat
+  y1 = Math.min(1, y1 + (y1 - y0) * 0.05);   // room for boots
+  const torso = [11,12,23,24].map(i => lm[i]);
+  const tx = torso.reduce((s,p) => s + p.x, 0) / 4, ty = torso.reduce((s,p) => s + p.y, 0) / 4;
+  return {x0, x1, y0, y1, cx:(x0+x1)/2, cy:(y0+y1)/2, w:x1-x0, h:y1-y0, color:shirtColor(tx, ty)};
+}
+
+function shirtColor(x, y) {
+  const vw = video.videoWidth, vh = video.videoHeight, s = vw * 0.02;
+  pctx.drawImage(video, x*vw - s/2, y*vh - s/2, s, s, 0, 0, 8, 8);
+  const d = pctx.getImageData(0, 0, 8, 8).data, c = [0,0,0];
+  for (let i = 0; i < d.length; i += 4) for (let k = 0; k < 3; k++) c[k] += d[i+k] / 64;
+  return c;
+}
+
+// Pick the detected person who best matches the one we are following
+function match(now) {
+  const lostFor = (now - lastSeen) / 1000;
+  let best = null, bestScore = Infinity;
+  for (const p of people) {
+    const move = Math.hypot(p.cx - target.cx, p.cy - target.cy) / Math.max(target.h, 0.1);
+    const size = Math.abs(Math.log(p.h / target.h));
+    const color = Math.hypot(...p.color.map((v,i) => v - target.color[i])) / 441;
+    if (move > 0.7 + lostFor) continue;
+    if (lostFor > 1 && color > 0.2) continue;
+    const score = move + size + color * 3;
+    if (score < bestScore) { bestScore = score; best = p; }
+  }
+  if (best) {
+    best.color = target.color.map((v,i) => v * 0.95 + best.color[i] * 0.05);
+    target = best; lastSeen = now;
+  }
+}
+
+mini.addEventListener('pointerdown', e => {
+  const r = mini.getBoundingClientRect();
+  pick((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+});
+function pick(x, y) {
+  if ($('mirror').checked) x = 1 - x;
+  const hits = people.filter(p => x >= p.x0-.04 && x <= p.x1+.04 && y >= p.y0-.04 && y <= p.y1+.04)
+    .sort((a,b) => Math.abs(a.cx - x) - Math.abs(b.cx - x));
+  if (!hits.length) return say('No person found there. Tap on a highlighted box.');
+  target = hits[0]; lastSeen = performance.now(); say('');
+}
+
+function wantedCrop(now) {
+  const vw = video.videoWidth, vh = video.videoHeight, aspect = out.width / out.height;
+  const maxH = Math.min(vh, vw / aspect);              // widest view possible
+  const lost = !target || now - lastSeen > 2000;
+  if (lost) return {cx: target ? target.cx*vw : vw/2, cy: vh/2, h: maxH};
+  const fill = +$('fill').value;
+  let h = Math.max(target.h * vh / fill, target.w * vw * 1.2 / aspect);
+  h = Math.min(maxH, Math.max(maxH / 3, h));           // limit digital zoom to 3x
+  return {cx: target.cx * vw, cy: target.cy * vh, h};
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw) return;
+  const dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now;
+
+  if (landmarker && video.currentTime !== lastVideoTime) {
+    lastVideoTime = video.currentTime;
+    people = landmarker.detectForVideo(video, now).landmarks.map(toPerson).filter(Boolean);
+    if (target) match(now);
+  }
+
+  const want = wantedCrop(now);
+  if (!crop) crop = {...want};
+  const ease = tau => 1 - Math.exp(-dt / tau);
+  if (Math.abs(want.cx - crop.cx) > crop.h * 0.02) crop.cx += (want.cx - crop.cx) * ease(0.35);
+  if (Math.abs(want.cy - crop.cy) > crop.h * 0.03) crop.cy += (want.cy - crop.cy) * ease(0.6);
+  crop.h += (want.h - crop.h) * ease(want.h > crop.h ? 0.3 : 1.2);  // zoom out fast, in slowly
+
+  const ch = Math.min(crop.h, vh, vw * out.height / out.width), cw = ch * out.width / out.height;
+  const sx = Math.min(vw - cw, Math.max(0, crop.cx - cw/2));
+  const sy = Math.min(vh - ch, Math.max(0, crop.cy - ch/2));
+  const mirror = $('mirror').checked;
+
+  octx.save();
+  if (mirror) { octx.translate(out.width, 0); octx.scale(-1, 1); }
+  octx.drawImage(video, sx, sy, cw, ch, 0, 0, out.width, out.height);
+  octx.restore();
+
+  // Small preview with boxes. It is never part of the recording.
+  const mw = 320, mh = Math.round(320 * vh / vw);
+  if (mini.width !== mw || mini.height !== mh) { mini.width = mw; mini.height = mh; }
+  mctx.save();
+  if (mirror) { mctx.translate(mw, 0); mctx.scale(-1, 1); }
+  mctx.drawImage(video, 0, 0, mw, mh);
+  for (const p of people) {
+    mctx.strokeStyle = p === target ? '#3f6' : '#fc0';
+    mctx.lineWidth = p === target ? 5 : 2;
+    mctx.strokeRect(p.x0*mw, p.y0*mh, p.w*mw, p.h*mh);
+  }
+  mctx.restore();
+
+  if (target && now - lastSeen > 2000) say('Lost the instructor. Tap them again.');
+  else if (target) say(recorder?.state === 'recording' ? '' : 'Following. Tap Record.');
+}
+
+$('rec').onclick = () => {
+  if (recorder?.state === 'recording') return recorder.stop();
+  const type = ['video/mp4;codecs=avc1,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  const stream = new MediaStream([...out.captureStream(30).getVideoTracks(), ...camStream.getAudioTracks()]);
+  const chunks = [];
+  recorder = new MediaRecorder(stream, {mimeType:type, videoBitsPerSecond:8_000_000});
+  recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+  recorder.onstop = () => {
+    const blob = new Blob(chunks, {type}), a = $('save');
+    if (a.href) URL.revokeObjectURL(a.href);
+    a.href = URL.createObjectURL(blob);
+    a.download = `dance-${new Date().toISOString().slice(0,19).replace(/[T:]/g,'-')}.${type.includes('mp4') ? 'mp4' : 'webm'}`;
+    a.hidden = false;
+    $('rec').textContent = 'Record';
+    for (const id of ['shape','facing']) $(id).disabled = false;
+    say('Tap Save video before recording again.');
+  };
+  recorder.start(1000);
+  $('save').hidden = true;
+  $('rec').textContent = 'Stop';
+  for (const id of ['shape','facing']) $(id).disabled = true;
+};
+</script>
+</body>
+</html>
