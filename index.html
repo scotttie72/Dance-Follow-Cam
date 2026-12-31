@@ -33,6 +33,8 @@
   <select id="facing" aria-label="Camera"><option value="environment">Back camera</option><option value="user">Front camera</option></select>
   <select id="shape" aria-label="Video shape"><option value="tall">Tall 9:16</option><option value="wide">Wide 16:9</option></select>
   <select id="fill" aria-label="Framing"><option value="0.8">Full body</option><option value="0.65">More room</option><option value="0.5">Wide shot</option></select>
+  <label>Mic <select id="mic" disabled style="max-width:60vw"><option value="">Default</option></select></label>
+  <meter id="level" min="0" max="1" value="0" aria-label="Mic level"></meter>
   <label><input type="checkbox" id="mirror"> Mirror</label>
   <a class="btn" id="save" hidden>Save video</a>
 </div>
@@ -51,6 +53,48 @@ let landmarker, camStream, recorder, wakeLock;
 let people = [], target = null, crop = null;
 let lastVideoTime = -1, lastSeen = 0, lastFrame = 0, running = false;
 
+let micStream, audioCtx, analyser, micSource;
+
+async function startMic(id = '') {
+  micStream?.getTracks().forEach(t => t.stop());
+  micStream = await navigator.mediaDevices.getUserMedia({audio: {
+    echoCancellation:false, noiseSuppression:false, autoGainControl:false,
+    ...(id && {deviceId:{exact:id}})
+  }});
+  audioCtx ??= new AudioContext();
+  audioCtx.resume();
+  if (!analyser) { analyser = audioCtx.createAnalyser(); analyser.fftSize = 1024; }
+  micSource?.disconnect();
+  micSource = audioCtx.createMediaStreamSource(micStream);
+  micSource.connect(analyser);
+  await listMics();
+}
+
+async function listMics() {
+  const mics = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+  const current = micStream?.getAudioTracks()[0]?.getSettings().deviceId;
+  $('mic').replaceChildren(...mics.map((d,i) => new Option(d.label || 'Microphone ' + (i+1), d.deviceId, false, d.deviceId === current)));
+  $('mic').disabled = recorder?.state === 'recording';
+}
+
+$('mic').onchange = () => startMic($('mic').value).catch(async () => {
+  await startMic().catch(() => {});
+  say('That mic could not be used. Switched to the default.');
+});
+
+navigator.mediaDevices.addEventListener('devicechange', () => {
+  if (!micStream || recorder?.state === 'recording') return;
+  const live = micStream.getAudioTracks()[0]?.readyState === 'live';
+  (live ? listMics() : startMic()).catch(e => say('Mic error: ' + e.message));
+});
+
+function showLevel() {
+  if (!analyser) return;
+  const d = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(d);
+  $('level').value = Math.min(1, Math.sqrt(d.reduce((s,v) => s + v*v, 0) / d.length) * 5);
+}
+
 const say = t => { $('msg').textContent = t; $('msg').hidden = !t; };
 
 async function loadModel() {
@@ -66,8 +110,7 @@ async function loadModel() {
 async function startCamera() {
   camStream?.getTracks().forEach(t => t.stop());
   camStream = await navigator.mediaDevices.getUserMedia({
-    video: {facingMode: $('facing').value, width:{ideal:1920}, height:{ideal:1080}, frameRate:{ideal:30}},
-    audio: {echoCancellation:false, noiseSuppression:false, autoGainControl:false}
+    video: {facingMode: $('facing').value, width:{ideal:1920}, height:{ideal:1080}, frameRate:{ideal:30}}
   });
   video.srcObject = camStream;
   await video.play();
@@ -79,6 +122,7 @@ $('start').onclick = async () => {
   try {
     say('Starting camera…');
     await startCamera();
+    await startMic();
     say('Loading the person finder…');
     await loadModel();
     $('rec').disabled = false;
@@ -170,6 +214,7 @@ function frame(now) {
   requestAnimationFrame(frame);
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw) return;
+  showLevel();
   const dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now;
 
   if (landmarker && video.currentTime !== lastVideoTime) {
@@ -216,7 +261,7 @@ $('rec').onclick = () => {
   if (recorder?.state === 'recording') return recorder.stop();
   const type = ['video/mp4;codecs=avc1,mp4a.40.2','video/mp4','video/webm;codecs=vp9,opus','video/webm']
     .find(t => MediaRecorder.isTypeSupported(t));
-  const stream = new MediaStream([...out.captureStream(30).getVideoTracks(), ...camStream.getAudioTracks()]);
+  const stream = new MediaStream([...out.captureStream(30).getVideoTracks(), ...micStream.getAudioTracks()]);
   const chunks = [];
   recorder = new MediaRecorder(stream, {mimeType:type, videoBitsPerSecond:8_000_000});
   recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
@@ -227,13 +272,13 @@ $('rec').onclick = () => {
     a.download = `dance-${new Date().toISOString().slice(0,19).replace(/[T:]/g,'-')}.${type.includes('mp4') ? 'mp4' : 'webm'}`;
     a.hidden = false;
     $('rec').textContent = 'Record';
-    for (const id of ['shape','facing']) $(id).disabled = false;
+    for (const id of ['shape','facing','mic']) $(id).disabled = false;
     say('Tap Save video before recording again.');
   };
   recorder.start(1000);
   $('save').hidden = true;
   $('rec').textContent = 'Stop';
-  for (const id of ['shape','facing']) $(id).disabled = true;
+  for (const id of ['shape','facing','mic']) $(id).disabled = true;
 };
 </script>
 </body>
